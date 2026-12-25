@@ -3,78 +3,39 @@
 #include <strings.h>
 
 #include "bootloader.h"
+#include "config.h"
 #include "led.h"
 #include "usbserial.h"
 
-#ifndef HOTKEY_BUTTON_PINS_MAP
-  #error "Define HOTKEY_BUTTON_PINS_MAP in platformio.ini, e.g. -DHOTKEY_BUTTON_PINS_MAP=2,3,4,..."
+// The companion reads the version from this line, and scripts/build-firmware.sh from the built file.
+#ifndef FIRMWARE_VERSION
+  #error "Define FIRMWARE_VERSION in platformio.ini, e.g. -DFIRMWARE_VERSION=0.1.0"
 #endif
-
-#ifndef BRIGHTNESS
-  #define BRIGHTNESS 64
-#endif
-
-#ifndef HOTKEY_BUTTONS
-  #define HOTKEY_BUTTONS 12
-#endif
-
-inline constexpr uint8_t HOTKEY_BUTTON_PINS[] = { HOTKEY_BUTTON_PINS_MAP };
-
-Led led;
-extern UsbSerial usbSerial;
-Bootloader bootloader;
-
-static constexpr uint32_t DEBOUNCE_MS = 20;
-static bool stablePressed[HOTKEY_BUTTONS]{};
-static bool lastRaw[HOTKEY_BUTTONS]{};
-static uint32_t lastChange[HOTKEY_BUTTONS]{};
-
 #define STR_HELPER(x) #x
 #define STR(x) STR_HELPER(x)
+static const char BANNER[] = "Hotkey Companion Firmware V" STR(FIRMWARE_VERSION);
 
-#define STRVA_HELPER(...) #__VA_ARGS__
-#define STRVA(...) STRVA_HELPER(__VA_ARGS__)
+static constexpr uint32_t DEBOUNCE_MS = 20;
+static constexpr uint32_t YELLOW = 0xFFFF00;
 
-static void printConfig()
+struct Button {
+  bool pressed;
+  bool lastRaw;
+  bool longSent;
+  uint32_t lastChange;
+  uint32_t pressedAt;
+};
+
+extern UsbSerial usbSerial;
+static Bootloader bootloader;
+static HotkeyConfig config = HotkeyConfig::defaults();
+static Button buttons[HotkeyConfig::MAX_BUTTONS]{};
+
+static void applyConfig()
 {
-  UsbSerial::println("=== CONFIG ===");
-  
-  // Core settings
-  UsbSerial::printf("SERIAL_BAUDRATE=%s\n", STR(SERIAL_BAUDRATE));
-  UsbSerial::printf("BRIGHTNESS=%s\n", STR(BRIGHTNESS));
-  UsbSerial::printf("HOTKEY_BUTTONS=%s\n", STR(HOTKEY_BUTTONS));
-
-  // Boot key
-#if BOOT_KEY_PIN >= 0
-  UsbSerial::printf("BOOT_KEY_PIN=%s\n", STR(BOOT_KEY_PIN));
-#else
-  usbSerial.println("BOOT_KEY_PIN=<disabled>");
-#endif
-  UsbSerial::printf("BOOT_KEY_ACTIVE_LOW=%s\n", STR(BOOT_KEY_ACTIVE_LOW));
-  UsbSerial::printf("BOOT_DBL_MS=%s\n", STR(BOOT_DBL_MS));
-
-  // LED-related (only if defined)
-#ifdef LED_PIN
-  UsbSerial::printf("LED_PIN=%s\n", STR(LED_PIN));
-#else
-  usbSerial.println("LED_PIN=<not defined>");
-#endif
-
-#ifdef LEDS_PER_BUTTON
-  UsbSerial::printf("LEDS_PER_BUTTON=%s\n", STR(LEDS_PER_BUTTON));
-#else
-  usbSerial.println("LEDS_PER_BUTTON=<not defined>");
-#endif
-
-  // Button pin map (macro text + resolved values)
-  UsbSerial::printf("HOTKEY_BUTTON_PINS_MAP=%s\n", STRVA(HOTKEY_BUTTON_PINS_MAP));
-
-  UsbSerial::println("HOTKEY_BUTTON_PINS=[");
-  for (uint8_t i = 0; i < HOTKEY_BUTTONS; i++) {
-    UsbSerial::printf("%u", (unsigned)HOTKEY_BUTTON_PINS[i]);
-    if (i + 1 < HOTKEY_BUTTONS) UsbSerial::println(",");
-  }
-  UsbSerial::println("]");
+  memset(buttons, 0, sizeof(buttons));
+  Led::init(config);  // first: it lets go of the old LED pin, which may be a button now
+  for (uint8_t i = 0; i < config.buttonCount; i++) pinMode(config.pins[i], INPUT_PULLUP);
 }
 
 static bool parseKeyVal(const char* tok, const char* key, const char** valOut) {
@@ -109,7 +70,25 @@ static bool parseColor24(const char* s, uint32_t* out) {
 
 enum class CmdResult : uint8_t { Unknown, Ok, Err };
 
-CmdResult handleCommand(char *line)
+// SET_CONFIG [PINS=2,3,4] [LED_PIN=29] [LEDS_PER_BUTTON=2] [BRIGHTNESS=64] [LONG_PRESS_MS=600]
+// What is left out goes back to its default. Nothing changes when a part is wrong.
+static CmdResult setConfig()
+{
+  HotkeyConfig next = HotkeyConfig::defaults();
+  for (char* tok = strtok(nullptr, " \t"); tok; tok = strtok(nullptr, " \t")) {
+    if (!next.set(tok)) return CmdResult::Err;
+  }
+  if (!next.valid()) return CmdResult::Err;
+  if (next == config) return CmdResult::Ok;
+
+  for (uint8_t i = 0; i < config.buttonCount; i++) pinMode(config.pins[i], INPUT);
+  config = next;
+  applyConfig();
+  Led::setAllLed(0);
+  return CmdResult::Ok;
+}
+
+static CmdResult handleCommand(char *line)
 {
   char *cmd = strtok(line, " \t");
   if (!cmd) return CmdResult::Err;
@@ -122,11 +101,19 @@ CmdResult handleCommand(char *line)
     return CmdResult::Ok; // (won't return on RP2040, but fine)
   }
 
-  if (strcasecmp(cmd, "CONFIG") == 0) {
+  if (strcasecmp(cmd, "VERSION") == 0) {
     if (strtok(nullptr, " \t") != nullptr) return CmdResult::Err;
-    printConfig();                 // implement as discussed earlier
+    UsbSerial::println(BANNER);
     return CmdResult::Ok;
   }
+
+  if (strcasecmp(cmd, "CONFIG") == 0) {
+    if (strtok(nullptr, " \t") != nullptr) return CmdResult::Err;
+    config.print();
+    return CmdResult::Ok;
+  }
+
+  if (strcasecmp(cmd, "SET_CONFIG") == 0) return setConfig();
 
   if (strcasecmp(cmd, "SET_SINGLE") == 0) {
     const char* bVal = nullptr;
@@ -170,21 +157,42 @@ CmdResult handleCommand(char *line)
   return CmdResult::Unknown;
 }
 
-void onConnect()
+static void onConnect()
 {
-  UsbSerial::println("Hotkey Companion Firmware V0.0.1");
-  Led::setAllLed(CRGB::Black);
-  Led::setBrightness(BRIGHTNESS);
+  UsbSerial::println(BANNER);
+  Led::setAllLed(0);
+}
+
+// "pressed N" at once, "long N" when it is still held after longPressMs, "released N" at the end.
+static void checkButton(uint8_t index, uint32_t now)
+{
+  Button& button = buttons[index];
+  const bool raw = digitalRead(config.pins[index]) == LOW;
+
+  if (raw != button.lastRaw) {
+    button.lastRaw = raw;
+    button.lastChange = now;
+  }
+
+  if ((now - button.lastChange) >= DEBOUNCE_MS && raw != button.pressed) {
+    button.pressed = raw;
+    if (raw) {
+      button.pressedAt = now;
+      button.longSent = false;
+    }
+    UsbSerial::printf(raw ? "pressed %u\n" : "released %u\n", (unsigned)index);
+  }
+
+  if (button.pressed && !button.longSent && (now - button.pressedAt) >= config.longPressMs) {
+    button.longSent = true;
+    UsbSerial::printf("long %u\n", (unsigned)index);
+  }
 }
 
 void setup() {
   bootloader.init();
-  Led::init();
-
-  for (unsigned char i : HOTKEY_BUTTON_PINS)
-  {
-    pinMode(i, INPUT_PULLUP);
-  }
+  applyConfig();
+  Led::setAllLed(YELLOW);
 
   usbSerial.onConnect(onConnect);
   usbSerial.begin();
@@ -195,12 +203,7 @@ void loop() {
   bootloader.check();
   usbSerial.tick();
 
-  char line[128];
-  if (usbSerial.readLine(line, sizeof(line)))
-  {
-    handleCommand(line);
-  }
-
+  char line[UsbSerial::LINE_BUF_SIZE];
   if (usbSerial.readLine(line, sizeof(line))) {
     CmdResult r = handleCommand(line);
     if (r == CmdResult::Ok) UsbSerial::println("OK");
@@ -208,25 +211,6 @@ void loop() {
     else UsbSerial::println("UNKNOWN");
   }
 
-  uint32_t now = millis();
-
-  for (uint8_t i = 0; i < HOTKEY_BUTTONS; i++)
-  {
-    bool rawPressed = digitalRead(HOTKEY_BUTTON_PINS[i]) == LOW;
-
-    if (rawPressed != lastRaw[i]) {
-      lastRaw[i] = rawPressed;
-      lastChange[i] = now;
-    }
-
-    if ((now - lastChange[i]) >= DEBOUNCE_MS && rawPressed != stablePressed[i]) {
-      stablePressed[i] = rawPressed;
-
-      if (stablePressed[i])
-      {
-        //Led::setLed(i, CRGB::Yellow);
-        UsbSerial::printf("pressed %u\n", i);
-      }
-    }
-  }
+  const uint32_t now = millis();
+  for (uint8_t i = 0; i < config.buttonCount; i++) checkButton(i, now);
 }

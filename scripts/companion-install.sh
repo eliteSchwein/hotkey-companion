@@ -9,7 +9,7 @@ HCPATH=$(dirname "$SCRIPTPATH")
 HCENV="${HOTKEYCOMPANION_VENV:-${HOME}/.HotkeyCompanion-env}"
 HCCONFIGPATH="/home/$(whoami)/printer_data/config/hotkey-companion.cfg"
 
-PACKAGES="python3-venv python3-dev"
+PACKAGES="python3-venv python3-dev libusb-1.0-0"
 
 ### set color variables
 green=$(echo -en "\e[92m")
@@ -186,6 +186,59 @@ install_systemd_service()
     sudo adduser "$USER" tty
 }
 
+# Lets the settings page flash keypads: only the RP2040 bootloader, and only for this user.
+install_udev_rule()
+{
+    status_msg "Allowing ${USER} to flash keypads"
+    echo "SUBSYSTEM==\"usb\", ATTRS{idVendor}==\"2e8a\", ATTRS{idProduct}==\"0003\", OWNER=\"${USER}\", MODE=\"0660\"" \
+        | sudo tee /etc/udev/rules.d/60-hotkey-companion.rules > /dev/null
+    sudo udevadm control --reload-rules || warn_msg "Reboot before flashing a keypad from the settings page"
+    sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=2e8a || true
+}
+
+install_web_page()
+{
+    local MOONRAKER="${MOONRAKER_DIR:-${HOME}/moonraker}"
+    local COMPONENT="${MOONRAKER}/moonraker/components/hotkey_companion_web.py"
+    local EXCLUDE="${MOONRAKER}/.git/info/exclude"
+    local CONFIG_DIR
+    CONFIG_DIR="$(dirname "${HCCONFIGPATH}")"
+    local MOONRAKER_CONF="${CONFIG_DIR}/moonraker.conf"
+    local ALLOWLIST
+    ALLOWLIST="$(dirname "${CONFIG_DIR}")/moonraker.asvc"
+
+    status_msg "Installing the settings page"
+
+    if [ ! -d "$(dirname "${COMPONENT}")" ] || [ ! -f "${MOONRAKER_CONF}" ]; then
+        warn_msg "Moonraker not found in ${MOONRAKER} (set MOONRAKER_DIR). Skipping the settings page"
+        return 0
+    fi
+    if [ -e "${COMPONENT}" ] && [ ! -L "${COMPONENT}" ]; then
+        warn_msg "${COMPONENT} already exists and is not a link. Skipping the settings page"
+        return 0
+    fi
+
+    ln -sfn "${HCPATH}/moonraker/hotkey_companion_web.py" "${COMPONENT}"
+    # keep Moonraker's checkout clean, so its updates are not blocked
+    if [ -f "${EXCLUDE}" ] && ! grep -Fxq "moonraker/components/hotkey_companion_web.py" "${EXCLUDE}"; then
+        printf '\nmoonraker/components/hotkey_companion_web.py\n' >> "${EXCLUDE}"
+    fi
+    if ! grep -Eq '^\[hotkey_companion_web\]' "${MOONRAKER_CONF}"; then
+        printf '\n[hotkey_companion_web]\nenv: %s\n' "${HCENV}" >> "${MOONRAKER_CONF}"
+    fi
+    # Moonraker only restarts services listed here
+    if [ -f "${ALLOWLIST}" ] && ! grep -Fxq "HotkeyCompanion" "${ALLOWLIST}"; then
+        printf '\nHotkeyCompanion\n' >> "${ALLOWLIST}"
+    fi
+    python3 "${SCRIPTPATH}/mainsail-link.py" "${CONFIG_DIR}/.theme/navi.json" || warn_msg "No Mainsail sidebar link"
+
+    if sudo systemctl restart moonraker; then
+        ok_msg "Settings page: http://<printer>/server/hotkey_companion"
+    else
+        warn_msg "Could not restart Moonraker. Check: journalctl -u moonraker"
+    fi
+}
+
 start_HotkeyCompanion()
 {
     status_msg "Starting service..."
@@ -203,4 +256,6 @@ install_packages
 create_virtualenv
 copy_config_if_missing
 install_systemd_service
+install_udev_rule
+install_web_page
 start_HotkeyCompanion

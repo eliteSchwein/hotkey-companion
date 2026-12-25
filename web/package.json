@@ -1,0 +1,14 @@
+{
+  "name": "hotkey-companion-web",
+  "private": true,
+  "description": "Hotkey Companion's page in Moonraker (/server/hotkey_companion), built into one self-contained dist/index.html",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch"
+  },
+  "devDependencies": {
+    "@hotwired/stimulus": "^3.2.2",
+    "esbuild": "^0.25.0"
+  }
+}

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Hotkey Companion settings</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23ff8800'%3E%3Cpath d='M4 4h4v4H4zm6 0h4v4h-4zm6 0h4v4h-4zM4 10h4v4H4zm6 0h4v4h-4zm6 0h4v4h-4zM4 16h4v4H4zm6 0h4v4h-4zm6 0h4v4h-4z'/%3E%3C/svg%3E">
+<!-- Hotkey Companion's page in Moonraker. Built from web/src by web/build.mjs: edit those, not dist. -->
+<style>{{style}}</style>
+</head>
+<body>
+<div data-controller="settings restart" data-settings-url-value="/server/hotkey_companion/settings"
+     data-settings-firmware-url-value="/server/hotkey_companion/firmware"
+     data-action="settings:loaded->restart#configure settings:saved->restart#suggest restart:toast->settings#showToast">
+  <header class="topbar">
+    <a class="icon-button" href="/" aria-label="Back to the printer" title="Back to the printer">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2Z"/></svg>
+    </a>
+    <h1 class="topbar__name">Hotkey Companion</h1>
+    <button class="button button--tonal topbar__restart" type="button" data-restart-target="button"
+            data-action="restart#restart" title="Restart Hotkey Companion, so saved settings take effect">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 4V1L8 5l4 4V6a6 6 0 1 1-6 6H4a8 8 0 1 0 8-8Z"/></svg>
+      <span data-restart-target="label">Restart</span>
+    </button>
+  </header>
+
+  <main class="content">
+    <p class="notice notice--warning" data-restart-target="offline" role="status" hidden>
+      <strong>Hotkey Companion is not running.</strong> Changes are still saved, and used when it starts.
+    </p>
+    <p class="notice notice--error" data-settings-target="problem" role="alert" hidden></p>
+    <div class="cards" data-settings-target="cards"><p class="card card__text">Loading…</p></div>
+    <footer class="foot">
+      <span data-settings-target="file"></span>
+      <a href="https://github.com/eliteSchwein/hotkey-companion" target="_blank" rel="noopener">GitHub</a>
+    </footer>
+  </main>
+
+  <div class="toast" data-settings-target="toast" role="status" aria-live="polite" hidden></div>
+</div>
+
+<script>{{script}}</script>
+</body>
+</html>

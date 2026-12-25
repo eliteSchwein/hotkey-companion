@@ -7,7 +7,7 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Iterable
+from typing import Any, Dict, Optional, Iterable, Tuple
 
 _HEX6_RE = re.compile(r"^[0-9a-fA-F]{6}$")
 
@@ -151,12 +151,38 @@ class MoonrakerConfig:
     port: int = 7125
 
 
+# The keypads whose wiring is known: `board` in [mcu ...] picks one, the other options there override it.
+# `layout` has the button numbers as the keys lie on the board, row by row.
+DEFAULT_BOARD = "fystec_hotkey"  # its wiring is also the firmware's own default (platformio.ini)
+BOARDS: Dict[str, Dict[str, Any]] = {
+    DEFAULT_BOARD: {
+        "label": "Fystec Hotkey, or other wiring",
+        "button_pins": tuple(range(2, 14)), "led_pin": 29, "leds_per_button": 2,
+        "layout": (),
+    },
+    # KEY1 to KEY7 are button 0 to 6: https://github.com/bigtreetech/HBB (HBB and HBB Fe V1.0)
+    "btt_hbb": {
+        "label": "BIGTREETECH HBB",
+        "button_pins": (25, 26, 27, 19, 18, 13, 12), "led_pin": 20, "leds_per_button": 1,
+        "layout": ((6, 5), (2, 3, 4), (1, 0)),
+    },
+}
+
+
 @dataclass(frozen=True)
 class McuConfig:
     name: str
     serial: str
     color_all: str = "FF8800"
     color_busy: str = "FFE600"
+
+    # The keypad's wiring and behaviour; None keeps the default of the board or the firmware.
+    board: str = DEFAULT_BOARD
+    button_pins: Optional[Tuple[int, ...]] = None  # GPIO of button 0, 1, ...
+    led_pin: Optional[int] = None
+    leds_per_button: Optional[int] = None
+    brightness: Optional[int] = None
+    long_press_ms: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -183,12 +209,48 @@ class ButtonConfig:
     gcode: Optional[str] = None
     websocket_message: Optional[Any] = None  # parsed JSON if provided
 
+    # with one of these, gcode and websocket_message run when the button is released
+    long_press_gcode: Optional[str] = None
+    long_press_websocket_message: Optional[Any] = None
+
 
 @dataclass(frozen=True)
 class HotkeyConfig:
     moonraker: MoonrakerConfig
     mcus: Dict[str, McuConfig]
     buttons: Dict[str, ButtonConfig]
+
+
+# What the firmware uses when [mcu ...] leaves these out (src/config.cpp).
+FIRMWARE_DEFAULTS = {"brightness": 64, "long_press_ms": 600}
+LAST_PIN = 29  # RP2040: GPIO 0 to 29
+MCU_LIMITS = {
+    "led_pin": (0, LAST_PIN), "leds_per_button": (1, 16), "brightness": (0, 255), "long_press_ms": (200, 10000),
+}
+
+
+def _parse_pins(sec: Section) -> Optional[Tuple[int, ...]]:
+    raw = sec.get("button_pins", "")
+    if not raw:
+        return None
+    parts = [part.strip() for part in raw.split(",")]
+    if not all(re.fullmatch(r"[0-9]{1,2}", part) and int(part) <= LAST_PIN for part in parts):
+        raise ConfigError(f"[{sec.name}] 'button_pins' must be GPIO numbers from 0 to {LAST_PIN}, like 2,3,4")
+    return tuple(int(part) for part in parts)
+
+
+def _check_pins(mcu: McuConfig) -> None:
+    board = BOARDS[mcu.board]
+    pins = mcu.button_pins or board["button_pins"]
+    led_pin = board["led_pin"] if mcu.led_pin is None else mcu.led_pin
+    if len(set(pins)) != len(pins):
+        raise ConfigError(f"[mcu {mcu.name}] 'button_pins' has a GPIO twice")
+    if led_pin in pins:
+        raise ConfigError(f"[mcu {mcu.name}] GPIO {led_pin} is used for a button and for the LEDs")
+
+
+def _parse_message(sec: Section, key: str) -> Optional[Any]:
+    return sec.getjson(key) if sec.get(key, "").strip() else None
 
 
 def load_config(path: str | Path) -> HotkeyConfig:
@@ -237,7 +299,12 @@ def load_config(path: str | Path) -> HotkeyConfig:
                 serial=serial,
                 color_all=color_all,
                 color_busy=color_busy,
+                board=sec.getenum("board", BOARDS, DEFAULT_BOARD),
+                button_pins=_parse_pins(sec),
+                **{key: sec.getint(key, minval=low, maxval=high) if sec.has(key) else None
+                   for key, (low, high) in MCU_LIMITS.items()},
             )
+            _check_pins(mcus[mcu_name])
 
         elif low.startswith("button "):
             btn_name = sec_name.split(" ", 1)[1].strip()
@@ -276,13 +343,7 @@ def load_config(path: str | Path) -> HotkeyConfig:
 
             gcode = sec.get("gcode", _UNSET) if sec.has("gcode") else None
 
-            # websocket_message: if present and non-empty, parse JSON
-            websocket_message = None
-            if sec.has("websocket_message"):
-                raw = sec.get("websocket_message", "")
-                raw = raw.strip()
-                if raw:
-                    websocket_message = sec.getjson("websocket_message")
+            long_press_gcode = sec.get("long_press_gcode", "")
 
             buttons[btn_name] = ButtonConfig(
                 name=btn_name,
@@ -299,7 +360,9 @@ def load_config(path: str | Path) -> HotkeyConfig:
                 led_heater=led_heater,
                 led_threshold=led_threshold,
                 gcode=_strip_quotes(gcode) if gcode is not None else None,
-                websocket_message=websocket_message,
+                websocket_message=_parse_message(sec, "websocket_message"),
+                long_press_gcode=_strip_quotes(long_press_gcode) or None,
+                long_press_websocket_message=_parse_message(sec, "long_press_websocket_message"),
             )
 
     # --- validation: referenced mcu must exist ---

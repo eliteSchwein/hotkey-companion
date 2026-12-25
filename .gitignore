@@ -6,3 +6,5 @@ out
 .HotkeyCompanion-env
 .hotkey-companion.cfg
 .hotkey-companion.cfg
+node_modules
+web/.dev

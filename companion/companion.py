@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from confighelper import load_config, HotkeyConfig
 from mcu_serial import MultiMcuSerial, McuSpec
+from presses import PressRouter
 
 
 def _norm_color(color: Any) -> str:
@@ -368,6 +369,16 @@ class LedEngine:
                 self.state[obj] = {}
             self.state[obj].update(fields)
 
+        self._show_dynamic()
+
+    def resync(self, mcu: str) -> None:
+        """A keypad has (re)connected with only its static colors: send it the others again."""
+        for key in [key for key in list(self._last_sent) if key[0] == mcu]:
+            self._last_sent.pop(key, None)
+        if self.state:
+            self._show_dynamic()
+
+    def _show_dynamic(self) -> None:
         # recompute all dynamic buttons (but DO NOT override busy)
         for b in self.cfg.buttons.values():
             st = str(getattr(b, "led_state", "")).lower()
@@ -402,8 +413,6 @@ def main() -> int:
     # serial bus
     bus = MultiMcuSerial(press_cb=None, startup_delay=0.1)
     bus.configure_static_from_config(cfg)
-    bus.connect(specs)
-
     # moonraker
     from moonraker_ws import MoonrakerWS, MoonrakerConn  # local import to avoid cycles
 
@@ -426,6 +435,7 @@ def main() -> int:
 
     engine = LedEngine(cfg, bus, button_index)
     ws.set_status_callback(engine.on_update)
+    bus.set_ready_callback(engine.resync)
 
     # stop handling
     stop = {"flag": False}
@@ -437,13 +447,14 @@ def main() -> int:
     signal.signal(signal.SIGTERM, request_stop)
 
     # action queue
-    actions: "queue.Queue[Tuple[str, int]]" = queue.Queue()
+    actions: "queue.Queue[Tuple[str, int, bool]]" = queue.Queue()
 
     # printer restart detection state
     klippy_state = "unknown"
     subscribed = False
     last_info_check = 0.0
     last_sub_attempt = 0.0
+    reported_versions: Dict[str, str] = {}
 
     def on_notify(method: str, params: Any) -> None:
         nonlocal subscribed
@@ -466,14 +477,14 @@ def main() -> int:
     def action_worker() -> None:
         while not stop["flag"]:
             try:
-                mcu, bid = actions.get(timeout=0.2)
+                mcu, bid, long_press = actions.get(timeout=0.2)
             except queue.Empty:
                 continue
 
             btns = button_index.get(mcu, {}).get(bid, [])
             for b in btns:
                 # websocket_message
-                msg = getattr(b, "websocket_message", None)
+                msg = b.long_press_websocket_message if long_press else b.websocket_message
                 if msg:
                     try:
                         payload = msg
@@ -498,7 +509,7 @@ def main() -> int:
                         print(f"[action] websocket_message failed: {e}", flush=True)
 
                 # gcode
-                gc = getattr(b, "gcode", None)
+                gc = b.long_press_gcode if long_press else b.gcode
                 if gc:
                     try:
                         if ws.is_connected:
@@ -512,8 +523,18 @@ def main() -> int:
     threading.Thread(target=action_worker, name="actions", daemon=True).start()
 
     # press handler
-    def on_press(mcu_name: str, button_id: int, _raw: str) -> None:
-        print(f"[{mcu_name}] pressed {button_id}", flush=True)
+    def run_actions(mcu_name: str, button_id: int, long_press: bool) -> None:
+        engine.press_busy(mcu_name, button_id, hold_s=0.8)
+        actions.put((mcu_name, button_id, long_press))
+
+    def firmware_version(mcu_name: str) -> Tuple[int, ...]:
+        version = bus.firmware_versions().get(mcu_name, "0")
+        return tuple(int(part) for part in version.split("."))
+
+    router = PressRouter(button_index, firmware_version, run_actions)
+
+    def on_press(mcu_name: str, button_id: int, event: str) -> None:
+        print(f"[{mcu_name}] {event} {button_id}", flush=True)
 
         btns = button_index.get(mcu_name, {}).get(button_id, [])
         if not btns:
@@ -523,11 +544,10 @@ def main() -> int:
             bus.colorSingle(mcu_name, button_id, base)
             return
 
-        # set busy color only (no active logic here)
-        engine.press_busy(mcu_name, button_id, hold_s=0.8)
-        actions.put((mcu_name, button_id))
+        router.handle(mcu_name, button_id, event)
 
     bus.set_press_callback(on_press)
+    bus.connect(specs)
 
     # connect moonraker thread (it auto-reconnects)
     try:
@@ -544,8 +564,18 @@ def main() -> int:
             # if websocket down, we can't talk to moonraker
             if not ws.is_connected:
                 subscribed = False
+                reported_versions = {}
                 time.sleep(0.05)
                 continue
+
+            # tell the settings page which firmware the keypads have
+            versions = bus.firmware_versions()
+            if versions != reported_versions:
+                reported_versions = versions
+                try:
+                    ws.call("server.hotkey_companion.devices", {"devices": versions}, timeout=2.0)
+                except Exception as e:
+                    print(f"[moonraker] settings page not told about the firmware: {e}", flush=True)
 
             now = time.monotonic()
 

@@ -4,60 +4,46 @@
 
 #include "led.h"
 
-#include "FastLED.h"
-#include "usbserial.h"
+#include <Adafruit_NeoPixel.h>
+#include <memory>
 
-#ifndef LED_PIN
-  #define LED_PIN 29
-#endif
+// Created at runtime, because its pin and length come from the config.
+static std::unique_ptr<Adafruit_NeoPixel> strip;
+static uint8_t ledsPerButton = 1;
+static uint8_t brightness = 0;
 
-#ifndef LEDS_PER_BUTTON
-  #define LEDS_PER_BUTTON 2
-#endif
-
-#ifndef BRIGHTNESS
-  #define BRIGHTNESS 64
-#endif
-
-#ifndef HOTKEY_BUTTONS
-  #define HOTKEY_BUTTONS 12
-#endif
-
-#define LED_TYPE WS2812B
-#define COLOR_ORDER GRB
-#define NUM_LEDS HOTKEY_BUTTONS * LEDS_PER_BUTTON
-
-CRGB leds[NUM_LEDS];
-
-void Led::init()
-{
-  CFastLED::addLeds<LED_TYPE, LED_PIN, COLOR_ORDER>(leds, NUM_LEDS)
-    .setCorrection(TypicalLEDStrip);
-  FastLED.setBrightness(BRIGHTNESS);
-  setAllLed(CRGB::Yellow);
+// WS2812 LEDs shine too green and blue: the usual correction for them (255, 176, 240), with the brightness.
+static uint32_t corrected(uint32_t color) {
+  const auto scale = [](uint32_t value, uint32_t correction) -> uint8_t {
+    return (uint8_t)((value & 0xFF) * correction * brightness / (255UL * 255UL));
+  };
+  return Adafruit_NeoPixel::Color(scale(color >> 16, 255), scale(color >> 8, 176), scale(color, 240));
 }
 
-void Led::setBrightness(fl::u8 brightness)
+void Led::init(const HotkeyConfig& config)
 {
-  FastLED.setBrightness(brightness);
-  FastLED.show();
+  if (strip) {
+    setAllLed(0);
+    delay(2);  // let the last LEDs get their data before the pin is released
+    strip.reset();
+  }
+  ledsPerButton = config.ledsPerButton;
+  brightness = config.brightness;
+  strip.reset(new Adafruit_NeoPixel((uint16_t)config.buttonCount * ledsPerButton, config.ledPin, NEO_GRB + NEO_KHZ800));
+  strip->begin();
 }
 
 void Led::setLed(uint8_t buttonIndex, uint32_t color)
 {
-  const uint16_t base = (uint16_t)buttonIndex * (uint16_t)LEDS_PER_BUTTON;
-  if (base >= NUM_LEDS) return;
+  const uint16_t base = (uint16_t)buttonIndex * ledsPerButton;
+  if (base >= strip->numPixels()) return;
 
-  for (uint8_t i = 0; i < LEDS_PER_BUTTON; i++) {
-    const uint16_t ledIndex = base + i;
-    if (ledIndex < NUM_LEDS) leds[ledIndex] = (CRGB)color;
-  }
-
-  FastLED.show();
+  strip->fill(corrected(color), base, ledsPerButton);
+  strip->show();
 }
 
 void Led::setAllLed(uint32_t color)
 {
-  fill_solid(leds, NUM_LEDS, color);
-  FastLED.show();
+  strip->fill(corrected(color));
+  strip->show();
 }

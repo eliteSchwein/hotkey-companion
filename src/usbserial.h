@@ -5,6 +5,7 @@
 class UsbSerial {
 public:
     using Callback = void (*)();
+    static constexpr size_t LINE_BUF_SIZE = 256;  // SET_CONFIG with every pin fits
 
     void begin();   // non-blocking
     void close();   // non-blocking
@@ -20,8 +21,6 @@ public:
     static void printf(const char* fmt, ...);
 
 private:
-    static constexpr size_t LINE_BUF_SIZE = 128;
-
     Callback onConnect_ = nullptr;
 
     bool cdcOpen_ = false;      // terminal open (DTR)
